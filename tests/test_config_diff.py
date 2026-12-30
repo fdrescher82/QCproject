@@ -588,4 +588,74 @@ def test_diff_items_and_groups_alert_trackers_order_ignored(tmp_path):
         wb_res.close()
 
 
+def test_diff_data_checks_duplicate_oids_issue18(tmp_path):
+    """Verifies Issue #18: Data checks with duplicate OIDs are compared as a set/multiset."""
+    def _write_report(path: Path, version: str, check_rows):
+        wb = openpyxl.Workbook()
+        ws_info = wb.active
+        ws_info.title = "Design info"
+        ws_info.append(["Items", "Settings"])
+        ws_info.append(["Items", "Settings"])
+        ws_info.append(["Study name", "EP102-101"])
+
+        ws_set = wb.create_sheet("Design settings")
+        ws_set.append(["Items", "Settings"])
+        ws_set.append(["Items", "Settings"])
+        ws_set.append(["Version", version])
+
+        ws_dc = wb.create_sheet("Data checks")
+        ws_dc.append(["Data checks", "", "", ""])
+        ws_dc.append(["OID", "Name", "True Expression", "Allows form save"])
+        for row in check_rows:
+            ws_dc.append(row)
+        wb.save(str(path))
+        wb.close()
+
+    old_file = tmp_path / "dc_old.xlsx"
+    new_file = tmp_path / "dc_new.xlsx"
+
+    _write_report(
+        old_file,
+        "22.0",
+        [
+            ["RC_CM_ENDAT_1_0_1", "Check A", "CMENDAT < CMSTDAT", "Yes"],
+            ["RC_CM_ENDAT_1_0_1", "Check B", "CMENDAT != null", "Yes"],
+            ["RC_LBUA_LBDAT_33_0_1", "Lab A", "LBDAT < RFICDAT", "Yes"],
+            ["RC_LBUA_LBDAT_33_0_1", "Lab B", "LBDAT > BRTHDAT", "No"],
+        ],
+    )
+    # Reordered RC_CM_ENDAT_1_0_1 (unchanged set!), and Lab B modified
+    _write_report(
+        new_file,
+        "24.0",
+        [
+            ["RC_CM_ENDAT_1_0_1", "Check B", "CMENDAT != null", "Yes"],
+            ["RC_CM_ENDAT_1_0_1", "Check A", "CMENDAT < CMSTDAT", "Yes"],
+            ["RC_LBUA_LBDAT_33_0_1", "Lab A", "LBDAT < RFICDAT", "Yes"],
+            ["RC_LBUA_LBDAT_33_0_1", "Lab B", "LBDAT >= BRTHDAT", "No"],
+        ],
+    )
+
+    out_path, diffs = generate_configuration_report_diff(old_file, new_file, tmp_path)
+    dc_diffs = [d for d in diffs if d["sheet_name"] == "Data checks"]
+    assert len(dc_diffs) == 1, f"Expected 1 diff, got {dc_diffs}"
+    assert dc_diffs[0]["record_key"] == "RC_LBUA_LBDAT_33_0_1"
+    assert dc_diffs[0]["change_type"] == "MODIFIED"
+    assert dc_diffs[0]["changed_field"] == "True Expression"
+    assert dc_diffs[0]["previous_value"] == "LBDAT > BRTHDAT"
+    assert dc_diffs[0]["current_value"] == "LBDAT >= BRTHDAT"
+
+    wb_out = openpyxl.load_workbook(str(out_path))
+    try:
+        ws_dc_out = wb_out["Data checks"]
+        # Row 3 & 4 (RC_CM_ENDAT_1_0_1) and Row 5 (Lab A) must NOT be highlighted
+        for r in (3, 4, 5):
+            assert ws_dc_out.cell(r, 1).fill.start_color.rgb != "00FFF2CC"
+        # Row 6 (Lab B) MUST be highlighted yellow
+        assert ws_dc_out.cell(6, 1).fill.start_color.rgb == "00FFF2CC"
+    finally:
+        wb_out.close()
+
+
+
 

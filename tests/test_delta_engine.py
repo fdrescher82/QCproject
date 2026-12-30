@@ -361,3 +361,193 @@ def test_updated_templates_pruning_mode2_amendment(tmp_path):
         wb_des.close()
 
 
+def test_parse_old_qc_ignores_strikethrough_text_issue19(tmp_path):
+    """Verifies Issue #19: compare ignores strikethrough old text in CellRichText cells."""
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from src.delta_engine import (
+        DIFF_NEW_FONT,
+        DIFF_OLD_FONT,
+        compare_sheet_delta,
+        extract_non_strikethrough_text,
+        parse_old_qc_sheet,
+    )
+    from src.models import ParsedSheet
+
+    # Unit check on helper
+    rt_mod = CellRichText()
+    rt_mod.append(TextBlock(DIFF_OLD_FONT, "Old Label\n"))
+    rt_mod.append(TextBlock(DIFF_NEW_FONT, "New Label"))
+    assert extract_non_strikethrough_text(rt_mod) == "New Label"
+
+    rt_cleared = CellRichText()
+    rt_cleared.append(TextBlock(DIFF_OLD_FONT, "Deleted text"))
+    assert extract_non_strikethrough_text(rt_cleared) == ""
+
+    assert extract_non_strikethrough_text("Plain text") == "Plain text"
+    assert extract_non_strikethrough_text(None) is None
+
+    # Round-trip workbook test with rich_text=True
+    old_qc_path = tmp_path / "old_qc_with_strike.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Viedoc - Items and Groups"
+    headers = [
+        "Design Version", "Form ID", "Item group ID", "Item ID", "Field label", "Tooltip",
+        "Critical Attributes", "QC Method", "Validation Date", "Validator", "Validation Status", "Comment",
+    ]
+    ws.append(headers)
+    ws.cell(2, 1, "23.0")
+    ws.cell(2, 2, "DM")
+    ws.cell(2, 3, "DMG")
+    ws.cell(2, 4, "AGE")
+    ws.cell(2, 5, rt_mod)
+    ws.cell(2, 6, rt_cleared)
+    ws.cell(2, 10, "QA")
+    ws.cell(2, 11, "Passed")
+    wb.save(str(old_qc_path))
+    wb.close()
+
+    wb_loaded = openpyxl.load_workbook(str(old_qc_path), data_only=True, rich_text=True)
+    try:
+        old_data = parse_old_qc_sheet(
+            wb_loaded["Viedoc - Items and Groups"],
+            "Viedoc - Items and Groups",
+            ["Form ID", "Item group ID", "Item ID"],
+        )
+    finally:
+        wb_loaded.close()
+
+    new_sheet = ParsedSheet(
+        qc_sheet_name="Viedoc - Items and Groups",
+        viedoc_sheet_name="Items and Groups",
+        lowest_headers=["Form ID", "Item group ID", "Item ID", "Field label", "Tooltip"],
+        rows=[["DM", "DMG", "AGE", "New Label", ""]],
+    )
+    deltas = compare_sheet_delta(old_data, new_sheet, ["Form ID", "Item group ID", "Item ID"])
+    assert len(deltas) == 1
+    assert deltas[0].change_type == "UNCHANGED", f"Expected UNCHANGED, got diffs: {deltas[0].diffs}"
+
+
+def test_data_checks_duplicate_oid_delta_issue18(tmp_path):
+    """Verifies Issue #18: duplicate Data Check OIDs are compared as a set/multiset, not first-match."""
+    from src.delta_engine import compare_sheet_delta, parse_old_qc_sheet
+    from src.models import ParsedSheet
+
+    headers = ["OID", "Check Name", "True Expression", "Allows form save"]
+    old_qc_path = tmp_path / "old_dc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Viedoc - Data Checks"
+    ws.append(
+        ["Design Version"] + headers + [
+            "Critical Attributes", "QC Method", "Validation Date", "Validator", "Validation Status", "Comment"
+        ]
+    )
+    ws.append(["22.0", "RC_CM_ENDAT_1_0_1", "Check A", "CMENDAT != null", "Yes", None, "Configuration Review", "01/NOV/2026", "V1", "Passed", None])
+    ws.append(["22.0", "RC_CM_ENDAT_1_0_1", "Check B", "CMENDAT < CMSTDAT", "Yes", None, "Configuration Review", "01/NOV/2026", "V2", "Passed", None])
+    ws.append(["22.0", "RC_UNIQUE", "Unique", "X > 0", "Yes", None, "Configuration Review", "01/NOV/2026", "V3", "Passed", None])
+    wb.save(str(old_qc_path))
+    wb.close()
+
+    wb_loaded = openpyxl.load_workbook(str(old_qc_path), data_only=True, rich_text=True)
+    try:
+        old_data = parse_old_qc_sheet(
+            wb_loaded["Viedoc - Data Checks"], "Viedoc - Data Checks", ["OID"]
+        )
+    finally:
+        wb_loaded.close()
+
+    assert len(old_data.records_list) == 3
+
+    # Case 1: Reordered duplicate OIDs -> all UNCHANGED
+    new_same = ParsedSheet(
+        qc_sheet_name="Viedoc - Data Checks",
+        viedoc_sheet_name="Data checks",
+        lowest_headers=headers,
+        rows=[
+            ["RC_CM_ENDAT_1_0_1", "Check B", "CMENDAT < CMSTDAT", "Yes"],
+            ["RC_CM_ENDAT_1_0_1", "Check A", "CMENDAT != null", "Yes"],
+            ["RC_UNIQUE", "Unique", "X > 0", "Yes"],
+        ],
+    )
+    deltas_same = compare_sheet_delta(old_data, new_same, ["OID"])
+    assert len(deltas_same) == 3
+    assert all(d.change_type == "UNCHANGED" for d in deltas_same)
+
+    # Case 2: One duplicate modified, one unchanged, one added
+    new_mod = ParsedSheet(
+        qc_sheet_name="Viedoc - Data Checks",
+        viedoc_sheet_name="Data checks",
+        lowest_headers=headers,
+        rows=[
+            ["RC_CM_ENDAT_1_0_1", "Check A", "CMENDAT != null", "Yes"],
+            ["RC_CM_ENDAT_1_0_1", "Check B", "CMENDAT <= CMSTDAT", "Yes"],
+            ["RC_CM_ENDAT_1_0_1", "Check C", "CMENDAT > BRTHDAT", "Yes"],
+            ["RC_UNIQUE", "Unique", "X > 0", "Yes"],
+        ],
+    )
+    deltas_mod = compare_sheet_delta(old_data, new_mod, ["OID"])
+    cm_deltas = [d for d in deltas_mod if d.record_key == ("RC_CM_ENDAT_1_0_1",)]
+    assert sorted(d.change_type for d in cm_deltas) == ["MODIFIED", "NEW", "UNCHANGED"]
+    mod_delta = next(d for d in cm_deltas if d.change_type == "MODIFIED")
+    assert [f.field_name for f in mod_delta.diffs] == ["True Expression"]
+    assert mod_delta.qc_data.validator == "V2"
+
+
+def test_write_amendment_sheet_qc_method_issue17(tmp_path):
+    """Verifies Issue #17 end-to-end in write_amendment_sheet."""
+    from src.delta_engine import FieldDiff, RowDelta, write_amendment_sheet
+    from src.models import SHEET_CONFIGS_BY_QC_NAME
+
+    cfg = SHEET_CONFIGS_BY_QC_NAME["Viedoc - Items and Groups"]
+    headers = ["Form ID", "Item group ID", "Item ID", "Label width", "Show on simple condition"]
+
+    deltas = [
+        # Non-critical change on a critical item -> Critical Attributes populated, QC Method = Configuration Review
+        RowDelta(
+            change_type="MODIFIED",
+            record_key=("DM", "DMG", "I1"),
+            key_description="DM / DMG / I1",
+            sheet_name=cfg.qc_sheet_name,
+            diffs=[FieldDiff(field_name="Label width", old_value="100", new_value="200")],
+            new_row_vals=["DM", "DMG", "I1", "200", "SEX == 1"],
+        ),
+        # Removed critical attribute -> QC Method = None (blank)
+        RowDelta(
+            change_type="MODIFIED",
+            record_key=("DM", "DMG", "I2"),
+            key_description="DM / DMG / I2",
+            sheet_name=cfg.qc_sheet_name,
+            diffs=[FieldDiff(field_name="Show on simple condition", old_value="SEX == 1", new_value="")],
+            new_row_vals=["DM", "DMG", "I2", "100", ""],
+        ),
+        # NEW critical item -> QC Method = None (blank)
+        RowDelta(
+            change_type="NEW",
+            record_key=("DM", "DMG", "I3"),
+            key_description="DM / DMG / I3",
+            sheet_name=cfg.qc_sheet_name,
+            new_row_vals=["DM", "DMG", "I3", "100", "AGE > 18"],
+        ),
+    ]
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = cfg.qc_sheet_name
+    write_amendment_sheet(ws, deltas, cfg, "2.0", headers)
+
+    # Row 2 (I1): Crit Attrs = "Show on simple condition", QC Method = "Configuration Review"
+    assert ws.cell(2, 7).value == "Show on simple condition"
+    assert ws.cell(2, 8).value == "Configuration Review"
+
+    # Row 3 (I2): Crit Attrs = None (cleared), QC Method = None (requires dynamic testing)
+    assert ws.cell(3, 7).value is None
+    assert ws.cell(3, 8).value is None
+
+    # Row 4 (I3 NEW): Crit Attrs = "Show on simple condition", QC Method = None
+    assert ws.cell(4, 7).value == "Show on simple condition"
+    assert ws.cell(4, 8).value is None
+    wb.close()
+
+
+
