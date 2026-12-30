@@ -275,3 +275,68 @@ def test_evaluate_alerts_issue7():
     )
     assert crit == "Condition (complex logic)"
     assert method is None
+
+
+def test_evaluate_modified_qc_method_issue17():
+    """Verifies Issue #17: MODIFIED rows determine QC Method from changed attributes only."""
+    from src.critical_attributes import evaluate_modified_qc_method
+
+    item_headers = [
+        "Form ID",
+        "Item group ID",
+        "Item ID",
+        "Type",
+        "Label width",
+        "Show on simple condition",
+        "Enable edit for roles",
+    ]
+    # Item has an existing visibility condition, but only non-critical 'Label width' changed
+    row_with_vis = ["DM", "DMG", "AGE", "Text", "200", "SEX == 1", "All roles"]
+    crit, full_method = evaluate_row_critical_attributes("Viedoc - Items and Groups", item_headers, row_with_vis)
+    assert crit == "Show on simple condition"
+    assert full_method is None  # NEW row still evaluates all attributes
+
+    mod_method_noncrit = evaluate_modified_qc_method(
+        "Viedoc - Items and Groups", item_headers, row_with_vis, ["Label width"]
+    )
+    assert mod_method_noncrit == "Configuration Review"
+
+    # Item has a Function type and its Type changed (critical)
+    row_func = ["VS", "VSG", "BMI", "Function", "100", "", "All roles"]
+    assert evaluate_modified_qc_method(
+        "Viedoc - Items and Groups", item_headers, row_func, ["Type"]
+    ) is None
+
+    # Previously active visibility condition was REMOVED/cleared (critical)
+    row_vis_removed = ["DM", "DMG", "AGE", "Text", "100", "", "All roles"]
+    assert evaluate_modified_qc_method(
+        "Viedoc - Items and Groups", item_headers, row_vis_removed, ["Show on simple condition"]
+    ) is None
+
+    # Events: Visibility condition removed vs non-critical label change
+    ev_headers = ["Study event ID", "Name", "Visibility condition"]
+    assert evaluate_modified_qc_method(
+        "Viedoc - Events", ev_headers, ["EV1", "Visit 1 Renamed", "SEX == 1"], ["Name"]
+    ) == "Configuration Review"
+    assert evaluate_modified_qc_method(
+        "Viedoc - Events", ev_headers, ["EV1", "Visit 1", ""], ["Visibility condition"]
+    ) is None
+
+    # Active Viedoc - Alerts exception: always dynamic testing regardless of changed field
+    alert_headers = ["Internal description of alert", "Action type", "Condition", "Message subject"]
+    assert evaluate_modified_qc_method(
+        "Viedoc - Alerts", alert_headers, ["ALT1", "Send email", "AGE > 18", "New subject"], ["Message subject"]
+    ) is None
+
+    # _NOFUTURE Data Check exception: always Configuration Review
+    dc_headers = ["OID", "True Expression", "Allows form save", "Error message"]
+    assert evaluate_modified_qc_method(
+        "Viedoc - Data Checks", dc_headers, ["RC_DATE_NOFUTURE", "DT > new Date()", "No", "Msg"], ["True Expression"]
+    ) == "Configuration Review"
+    assert evaluate_modified_qc_method(
+        "Viedoc - Data Checks", dc_headers, ["RC_DATE_CHECK", "DT > new Date()", "Yes", "Msg"], ["Error message"]
+    ) == "Configuration Review"
+    assert evaluate_modified_qc_method(
+        "Viedoc - Data Checks", dc_headers, ["RC_DATE_CHECK", "DT > new Date()", "No", "Msg"], ["Allows form save"]
+    ) is None
+

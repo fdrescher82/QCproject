@@ -265,3 +265,84 @@ def evaluate_row_critical_attributes(
     if triggered_cols:
         return ", ".join(triggered_cols), None
     return None, "Configuration Review"
+
+
+def _get_critical_column_names(
+    qc_sheet_name: str,
+    row_map: Dict[str, Tuple[str, Any]],
+) -> List[str]:
+    """Returns the actual header names of critical attribute columns for a sheet."""
+    crit_cols: List[str] = []
+
+    if qc_sheet_name == "Viedoc - Items and Groups":
+        candidates_groups = [
+            ("Show on simple condition", "Show/Hide on simple condition", "Hide on simple condition"),
+            ("Show on advanced condition", "Show/Hide on advanced condition", "Hide on advanced condition"),
+            ("Enable edit for roles", "Enable edit for"),
+            ("Show to roles",),
+            ("Type", "Data type", "Item type"),
+        ]
+        for group in candidates_groups:
+            h_name, _ = _get_col_val(row_map, *group)
+            if h_name:
+                crit_cols.append(h_name)
+
+    elif qc_sheet_name in ("Viedoc - Events", "Viedoc - Activities"):
+        h_name, _ = _get_col_val(row_map, "Visibility condition")
+        if h_name:
+            crit_cols.append(h_name)
+
+    elif qc_sheet_name == "Viedoc - Forms":
+        h_name, _ = _get_col_val(row_map, "Item visibility", "Item Visibility")
+        if h_name:
+            crit_cols.append(h_name)
+
+    elif qc_sheet_name == "Viedoc - Functions":
+        h_name, _ = _get_col_val(
+            row_map, "Java script Expression", "JavaScript Expression", "Expression"
+        )
+        if h_name:
+            crit_cols.append(h_name)
+
+    elif qc_sheet_name == "Viedoc - Data Checks":
+        _, oid_val = _get_col_val(row_map, "OID")
+        if not oid_val.upper().endswith("_NOFUTURE"):
+            h_expr, _ = _get_col_val(row_map, "True Expression")
+            if h_expr:
+                crit_cols.append(h_expr)
+            h_save, _ = _get_col_val(row_map, "Allows form save", "Allow form save")
+            if h_save:
+                crit_cols.append(h_save)
+
+    return crit_cols
+
+
+def evaluate_modified_qc_method(
+    qc_sheet_name: str,
+    headers: List[str],
+    row_vals: List[Any],
+    changed_fields: List[str],
+) -> Optional[str]:
+    """Determines QC Method for MODIFIED amendment rows based solely on changed attributes (Issue #17).
+
+    - Active Viedoc - Alerts remain an exception and always require dynamic testing (returns None).
+    - For all other sheets, intersects changed_fields against the sheet's critical attribute columns:
+      * If any changed field is a critical attribute (added, modified, or removed/cleared) -> None.
+      * Otherwise -> 'Configuration Review'.
+    - Special rule: Data Checks with OID ending in '_NOFUTURE' always return 'Configuration Review'.
+    """
+    if qc_sheet_name == "Viedoc - Alerts":
+        return None
+
+    row_map: Dict[str, Tuple[str, Any]] = {}
+    for i, h in enumerate(headers):
+        if h:
+            val = row_vals[i] if i < len(row_vals) else None
+            row_map[h.strip().lower()] = (h.strip(), val)
+
+    crit_col_names = {c.strip().lower() for c in _get_critical_column_names(qc_sheet_name, row_map)}
+    changed_lower = {f.strip().lower() for f in changed_fields if f}
+
+    if changed_lower & crit_col_names:
+        return None
+    return "Configuration Review"

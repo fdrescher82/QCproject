@@ -565,6 +565,236 @@ def diff_global_reports_configuration(
     return diff_entries, sheet_has_changes
 
 
+def diff_data_checks_sheet(
+    ws_old: openpyxl.worksheet.worksheet.Worksheet,
+    ws_out: openpyxl.worksheet.worksheet.Worksheet,
+    old_version: str,
+    new_version: str,
+    sheet_name: str = "Data checks",
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Compares 'Data checks' sheets allowing non-unique OIDs (Issue #18).
+
+    Groups rows by OID and checks whether the multiset of checks for each OID
+    is unchanged, using exact 1-to-1 matching first and greedy best-pair matching
+    for modified leftovers. Unmatched new rows are marked NEW and unmatched old
+    rows are appended as REMOVED.
+    """
+    _, old_data_start, old_headers, old_key_names, old_ignore_keys = detect_sheet_structure(
+        ws_old, sheet_name
+    )
+    old_header_to_idx = {h: i for i, h in enumerate(old_headers)}
+    old_key_indices = [old_header_to_idx[k] for k in old_key_names if k in old_header_to_idx]
+
+    old_by_key: Dict[Tuple[str, ...], List[Tuple[Dict[str, Any], List[Any]]]] = {}
+    for r in range(old_data_start, ws_old.max_row + 1):
+        row_vals = [ws_old.cell(r, c).value for c in range(1, len(old_headers) + 1)]
+        if not any(v is not None and str(v).strip() != "" for v in row_vals):
+            continue
+        key_parts = (
+            [normalize_value(row_vals[idx]) if idx < len(row_vals) else "" for idx in old_key_indices]
+            if old_key_indices
+            else [normalize_value(row_vals[0]) if row_vals else str(r)]
+        )
+        if any(normalize_value(part).lower() in old_ignore_keys for part in key_parts):
+            continue
+        spec_dict = {h: (row_vals[idx] if idx < len(row_vals) else None) for h, idx in old_header_to_idx.items()}
+        old_by_key.setdefault(tuple(key_parts), []).append((spec_dict, row_vals))
+
+    _, new_data_start, headers, key_names, ignore_keys = detect_sheet_structure(
+        ws_out, sheet_name
+    )
+    header_to_idx = {h: i for i, h in enumerate(headers)}
+    key_indices = [header_to_idx[k] for k in key_names if k in header_to_idx]
+
+    new_by_key: Dict[Tuple[str, ...], List[Tuple[int, Dict[str, Any], List[Any]]]] = {}
+    key_order: List[Tuple[str, ...]] = []
+    for r in range(new_data_start, ws_out.max_row + 1):
+        row_vals = [ws_out.cell(r, c).value for c in range(1, len(headers) + 1)]
+        if not any(v is not None and str(v).strip() != "" for v in row_vals):
+            continue
+        key_parts = (
+            [normalize_value(row_vals[idx]) if idx < len(row_vals) else "" for idx in key_indices]
+            if key_indices
+            else [normalize_value(row_vals[0]) if row_vals else str(r)]
+        )
+        if any(normalize_value(part).lower() in ignore_keys for part in key_parts):
+            continue
+        record_key = tuple(key_parts)
+        spec_dict = {h: (row_vals[idx] if idx < len(row_vals) else None) for h, idx in header_to_idx.items()}
+        if record_key not in new_by_key:
+            new_by_key[record_key] = []
+            key_order.append(record_key)
+        new_by_key[record_key].append((r, spec_dict, row_vals))
+
+    diff_entries: List[Dict[str, Any]] = []
+    sheet_has_changes = False
+
+    def _mark_new_row(row_idx: int, key_desc: str) -> None:
+        nonlocal sheet_has_changes
+        sheet_has_changes = True
+        for c_idx in range(1, len(headers) + 1):
+            ws_out.cell(row_idx, c_idx).fill = YELLOW_FILL
+        diff_entries.append({
+            "sheet_name": sheet_name,
+            "change_type": "NEW",
+            "record_key": key_desc,
+            "changed_field": "(Entire Record)",
+            "previous_value": "N/A",
+            "current_value": f"Added in v{new_version}",
+        })
+
+    def _mark_removed_row(old_vals: List[Any], key_desc: str) -> None:
+        nonlocal sheet_has_changes
+        sheet_has_changes = True
+        append_row_idx = ws_out.max_row + 1
+        for c_idx, val in enumerate(old_vals, 1):
+            cell = ws_out.cell(append_row_idx, c_idx)
+            set_cell_value_safe(cell, val)
+            cell.fill = REMOVED_FILL
+            cell.font = REMOVED_FONT
+            cell.border = DATA_BORDER
+            cell.alignment = DATA_ALIGNMENT
+        ws_out.cell(append_row_idx, 1).comment = Comment(
+            f"[Removed in v{new_version}]\nExisted in v{old_version}",
+            "QC Automation",
+        )
+        diff_entries.append({
+            "sheet_name": sheet_name,
+            "change_type": "REMOVED",
+            "record_key": key_desc,
+            "changed_field": "(Entire Record)",
+            "previous_value": f"Existed in v{old_version}",
+            "current_value": "Removed",
+        })
+
+    for record_key in key_order:
+        key_desc = " / ".join(p for p in record_key if p)
+        new_group = new_by_key[record_key]
+        old_group = old_by_key.get(record_key, [])
+
+        if not old_group:
+            for r_idx, _, _ in new_group:
+                _mark_new_row(r_idx, key_desc)
+            continue
+
+        # 1. Exact multiset 1-to-1 matching
+        used_old: Set[int] = set()
+        unmatched_new_indices: List[int] = []
+
+        for n_idx, (r_idx, new_rec, new_vals) in enumerate(new_group):
+            matched_o_idx: Optional[int] = None
+            for o_idx, (old_rec, _) in enumerate(old_group):
+                if o_idx in used_old:
+                    continue
+                is_exact = True
+                for h_name in header_to_idx:
+                    if h_name in old_rec:
+                        if not are_config_values_equal(sheet_name, h_name, old_rec[h_name], new_rec[h_name]):
+                            is_exact = False
+                            break
+                if is_exact:
+                    matched_o_idx = o_idx
+                    break
+            if matched_o_idx is not None:
+                used_old.add(matched_o_idx)
+            else:
+                unmatched_new_indices.append(n_idx)
+
+        unmatched_old_indices = [o_idx for o_idx in range(len(old_group)) if o_idx not in used_old]
+
+        # 2. Greedy best-pair matching for remaining rows sharing the same OID
+        pair_candidates: List[Tuple[int, int, int]] = []
+        for n_idx in unmatched_new_indices:
+            _, new_rec, _ = new_group[n_idx]
+            for o_idx in unmatched_old_indices:
+                old_rec, _ = old_group[o_idx]
+                matches = sum(
+                    1
+                    for h_name in header_to_idx
+                    if h_name in old_rec
+                    and are_config_values_equal(sheet_name, h_name, old_rec[h_name], new_rec[h_name])
+                )
+                pair_candidates.append((matches, n_idx, o_idx))
+
+        pair_candidates.sort(key=lambda t: t[0], reverse=True)
+        paired_new: Set[int] = set()
+        paired_old: Set[int] = set()
+
+        for _, n_idx, o_idx in pair_candidates:
+            if n_idx in paired_new or o_idx in paired_old:
+                continue
+            paired_new.add(n_idx)
+            paired_old.add(o_idx)
+            r_idx, new_rec, _ = new_group[n_idx]
+            old_rec, _ = old_group[o_idx]
+            row_modified = False
+
+            for h_name, col_idx in header_to_idx.items():
+                if h_name in old_rec:
+                    old_v = old_rec[h_name]
+                    new_v = new_rec[h_name]
+                    if not are_config_values_equal(sheet_name, h_name, old_v, new_v):
+                        row_modified = True
+                        sheet_has_changes = True
+                        cell = ws_out.cell(r_idx, col_idx + 1)
+                        cell.fill = YELLOW_FILL
+
+                        clean_old = str(old_v).rstrip("\r\n") if old_v is not None else ""
+                        clean_new = str(new_v).rstrip("\r\n") if new_v is not None else ""
+
+                        if clean_old and clean_new:
+                            rt = CellRichText()
+                            rt.append(TextBlock(DIFF_OLD_FONT, clean_old + "\n"))
+                            rt.append(TextBlock(DIFF_NEW_FONT, clean_new))
+                            cell.value = rt
+                        elif clean_old and not clean_new:
+                            rt = CellRichText()
+                            rt.append(TextBlock(DIFF_OLD_FONT, clean_old))
+                            cell.value = rt
+                        else:
+                            set_cell_value_safe(cell, new_v)
+
+                        old_display = str(old_v) if old_v is not None else "(empty)"
+                        cell.comment = Comment(
+                            f"[v{new_version} Modified]\nPrevious: {old_display}",
+                            "QC Automation",
+                        )
+
+                        diff_entries.append({
+                            "sheet_name": sheet_name,
+                            "change_type": "MODIFIED",
+                            "record_key": key_desc,
+                            "changed_field": h_name,
+                            "previous_value": str(old_v) if old_v is not None else "",
+                            "current_value": str(new_v) if new_v is not None else "",
+                        })
+
+            if row_modified:
+                for c_idx in range(1, len(headers) + 1):
+                    ws_out.cell(r_idx, c_idx).fill = YELLOW_FILL
+
+        for n_idx in unmatched_new_indices:
+            if n_idx not in paired_new:
+                r_idx, _, _ = new_group[n_idx]
+                _mark_new_row(r_idx, key_desc)
+
+        for o_idx in unmatched_old_indices:
+            if o_idx not in paired_old:
+                _, old_vals = old_group[o_idx]
+                _mark_removed_row(old_vals, key_desc)
+
+    for old_key, old_group in old_by_key.items():
+        if old_key not in new_by_key:
+            old_key_desc = " / ".join(p for p in old_key if p)
+            for _, old_vals in old_group:
+                _mark_removed_row(old_vals, old_key_desc)
+
+    if sheet_has_changes:
+        ws_out.sheet_properties.tabColor = YELLOW_TAB_COLOR
+
+    return diff_entries, sheet_has_changes
+
+
 def generate_configuration_report_diff(
     old_report_path: Path,
     new_report_path: Path,
@@ -636,6 +866,13 @@ def generate_configuration_report_diff(
                 sheet_name in CONFIG_REPORT_SHEET_DEFS and CONFIG_REPORT_SHEET_DEFS[sheet_name].get("multi_section")
             ):
                 diffs, changed = diff_global_reports_configuration(
+                    ws_old, ws_out, old_version, new_version, sheet_name=sheet_name
+                )
+                all_diff_entries.extend(diffs)
+                continue
+
+            if sheet_name == "Data checks":
+                diffs, changed = diff_data_checks_sheet(
                     ws_old, ws_out, old_version, new_version, sheet_name=sheet_name
                 )
                 all_diff_entries.extend(diffs)

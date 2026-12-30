@@ -17,7 +17,10 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from src.critical_attributes import evaluate_row_critical_attributes
+from src.critical_attributes import (
+    evaluate_modified_qc_method,
+    evaluate_row_critical_attributes,
+)
 from src.generator import (
     DATA_ALIGNMENT,
     DATA_BORDER,
@@ -157,10 +160,30 @@ class OldQCSheetData:
     sheet_name: str
     headers: List[str]
     records: Dict[Tuple[str, ...], OldQCRecord] = field(default_factory=dict)
+    records_list: List[OldQCRecord] = field(default_factory=list)
+
+
+def extract_non_strikethrough_text(val: Any) -> Any:
+    """Extracts only non-strikethrough text from a CellRichText value (Issue #19).
+
+    For plain values or non-rich-text values, returns the value unchanged.
+    """
+    if isinstance(val, CellRichText):
+        parts = []
+        for block in val:
+            if isinstance(block, TextBlock):
+                if block.font and block.font.strike:
+                    continue
+                parts.append(str(block.text) if block.text is not None else "")
+            else:
+                parts.append(str(block) if block is not None else "")
+        return "".join(parts)
+    return val
 
 
 def normalize_value(val: Any) -> str:
     """Normalizes cell values for reliable comparison."""
+    val = extract_non_strikethrough_text(val)
     if val is None:
         return ""
     return str(val).replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -196,12 +219,16 @@ def parse_old_qc_sheet(
     key_indices = [header_to_idx.get(k) for k in key_col_names]
 
     records: Dict[Tuple[str, ...], OldQCRecord] = {}
+    records_list: List[OldQCRecord] = []
 
     def _safe_get(row_v: List[Any], idx: Optional[int]) -> Optional[Any]:
         return row_v[idx] if idx is not None and idx < len(row_v) else None
 
     for r in range(2, ws.max_row + 1):
-        row_vals = [ws.cell(r, c).value for c in range(1, len(headers) + 1)]
+        row_vals = [
+            extract_non_strikethrough_text(ws.cell(r, c).value)
+            for c in range(1, len(headers) + 1)
+        ]
         if not any(v is not None and str(v).strip() != "" for v in row_vals):
             continue
         if is_help_or_info_row(row_vals):
@@ -227,18 +254,208 @@ def parse_old_qc_sheet(
             comment=_safe_get(row_vals, comment_idx),
         )
 
-        records[record_key] = OldQCRecord(
+        rec = OldQCRecord(
             key=record_key,
             spec_values=spec_dict,
             full_row=row_vals,
             qc_data=qc_data,
         )
+        records[record_key] = rec
+        records_list.append(rec)
 
     return OldQCSheetData(
         sheet_name=sheet_name,
         headers=headers,
         records=records,
+        records_list=records_list,
     )
+
+
+def _compare_data_checks_delta(
+    old_sheet: OldQCSheetData,
+    new_sheet: ParsedSheet,
+    key_col_names: List[str],
+) -> List[RowDelta]:
+    """Compares Data Checks rows grouped by OID to handle non-unique OIDs (Issue #18).
+
+    Performs multiset 1-to-1 exact matching first, then greedy best-pair matching
+    for remaining rows sharing the same OID. Leftovers are classified as NEW or REMOVED.
+    """
+    deltas: List[RowDelta] = []
+    new_headers = new_sheet.lowest_headers
+    new_header_to_idx = {h: i for i, h in enumerate(new_headers)}
+    new_key_indices = [new_header_to_idx[k] for k in key_col_names if k in new_header_to_idx]
+
+    excluded_cols = {
+        c.strip().lower()
+        for c in COLUMNS_EXCLUDED_FROM_RE_QC.get(new_sheet.qc_sheet_name, set())
+    }
+
+    old_records = old_sheet.records_list if old_sheet.records_list else list(old_sheet.records.values())
+    old_by_key: Dict[Tuple[str, ...], List[OldQCRecord]] = {}
+    for rec in old_records:
+        old_by_key.setdefault(rec.key, []).append(rec)
+
+    new_by_key: Dict[Tuple[str, ...], List[List[Any]]] = {}
+    key_order: List[Tuple[str, ...]] = []
+    for row_vals in new_sheet.rows:
+        key_parts = [
+            normalize_value(row_vals[idx]) if idx < len(row_vals) else ""
+            for idx in new_key_indices
+        ]
+        key = tuple(key_parts)
+        if key not in new_by_key:
+            new_by_key[key] = []
+            key_order.append(key)
+        new_by_key[key].append(row_vals)
+
+    for key in key_order:
+        new_group = new_by_key[key]
+        old_group = old_by_key.get(key, [])
+
+        if not old_group:
+            for row_vals in new_group:
+                deltas.append(
+                    RowDelta(
+                        change_type="NEW",
+                        record_key=key,
+                        key_description=" / ".join(key),
+                        sheet_name=new_sheet.qc_sheet_name,
+                        new_row_vals=row_vals,
+                    )
+                )
+            continue
+
+        # 1. Multiset exact matching on comparable columns
+        used_old: Set[int] = set()
+        unmatched_new_indices: List[int] = []
+
+        for n_idx, row_vals in enumerate(new_group):
+            matched_o_idx: Optional[int] = None
+            for o_idx, old_rec in enumerate(old_group):
+                if o_idx in used_old:
+                    continue
+                is_exact = True
+                for h in new_headers:
+                    if h.strip().lower() in excluded_cols:
+                        continue
+                    if h in old_rec.spec_values:
+                        new_v = row_vals[new_header_to_idx[h]] if new_header_to_idx[h] < len(row_vals) else None
+                        if normalize_value(old_rec.spec_values[h]) != normalize_value(new_v):
+                            is_exact = False
+                            break
+                if is_exact:
+                    matched_o_idx = o_idx
+                    break
+
+            if matched_o_idx is not None:
+                used_old.add(matched_o_idx)
+                deltas.append(
+                    RowDelta(
+                        change_type="UNCHANGED",
+                        record_key=key,
+                        key_description=" / ".join(key),
+                        sheet_name=new_sheet.qc_sheet_name,
+                        diffs=[],
+                        new_row_vals=row_vals,
+                        qc_data=old_group[matched_o_idx].qc_data,
+                    )
+                )
+            else:
+                unmatched_new_indices.append(n_idx)
+
+        unmatched_old_indices = [o_idx for o_idx in range(len(old_group)) if o_idx not in used_old]
+
+        # 2. Greedy best-pair matching for remaining rows with the same OID
+        pair_candidates: List[Tuple[int, int, int]] = []
+        for n_idx in unmatched_new_indices:
+            row_vals = new_group[n_idx]
+            for o_idx in unmatched_old_indices:
+                old_rec = old_group[o_idx]
+                matches = 0
+                for h in new_headers:
+                    if h.strip().lower() in excluded_cols:
+                        continue
+                    if h in old_rec.spec_values:
+                        new_v = row_vals[new_header_to_idx[h]] if new_header_to_idx[h] < len(row_vals) else None
+                        if normalize_value(old_rec.spec_values[h]) == normalize_value(new_v):
+                            matches += 1
+                pair_candidates.append((matches, n_idx, o_idx))
+
+        pair_candidates.sort(key=lambda t: t[0], reverse=True)
+        paired_new: Set[int] = set()
+        paired_old: Set[int] = set()
+
+        for _, n_idx, o_idx in pair_candidates:
+            if n_idx in paired_new or o_idx in paired_old:
+                continue
+            paired_new.add(n_idx)
+            paired_old.add(o_idx)
+            row_vals = new_group[n_idx]
+            old_rec = old_group[o_idx]
+            diffs: List[FieldDiff] = []
+            for h in new_headers:
+                if h.strip().lower() in excluded_cols:
+                    continue
+                if h in old_rec.spec_values:
+                    old_val = old_rec.spec_values[h]
+                    new_col_idx = new_header_to_idx[h]
+                    new_val = row_vals[new_col_idx] if new_col_idx < len(row_vals) else None
+                    if normalize_value(old_val) != normalize_value(new_val):
+                        diffs.append(FieldDiff(field_name=h, old_value=old_val, new_value=new_val))
+            deltas.append(
+                RowDelta(
+                    change_type="MODIFIED" if diffs else "UNCHANGED",
+                    record_key=key,
+                    key_description=" / ".join(key),
+                    sheet_name=new_sheet.qc_sheet_name,
+                    diffs=diffs,
+                    new_row_vals=row_vals,
+                    qc_data=old_rec.qc_data,
+                )
+            )
+
+        for n_idx in unmatched_new_indices:
+            if n_idx not in paired_new:
+                deltas.append(
+                    RowDelta(
+                        change_type="NEW",
+                        record_key=key,
+                        key_description=" / ".join(key),
+                        sheet_name=new_sheet.qc_sheet_name,
+                        new_row_vals=new_group[n_idx],
+                    )
+                )
+
+        for o_idx in unmatched_old_indices:
+            if o_idx not in paired_old:
+                old_rec = old_group[o_idx]
+                deltas.append(
+                    RowDelta(
+                        change_type="REMOVED",
+                        record_key=key,
+                        key_description=" / ".join(key),
+                        sheet_name=new_sheet.qc_sheet_name,
+                        old_row_vals=old_rec.full_row,
+                        qc_data=old_rec.qc_data,
+                    )
+                )
+
+    for old_key, old_group in old_by_key.items():
+        if old_key not in new_by_key:
+            for old_rec in old_group:
+                deltas.append(
+                    RowDelta(
+                        change_type="REMOVED",
+                        record_key=old_key,
+                        key_description=" / ".join(old_key),
+                        sheet_name=new_sheet.qc_sheet_name,
+                        old_row_vals=old_rec.full_row,
+                        qc_data=old_rec.qc_data,
+                    )
+                )
+
+    return deltas
 
 
 def compare_sheet_delta(
@@ -247,6 +464,9 @@ def compare_sheet_delta(
     key_col_names: List[str],
 ) -> List[RowDelta]:
     """Compares old QC sheet against new parsed sheet and categorizes each row."""
+    if new_sheet.qc_sheet_name == "Viedoc - Data Checks":
+        return _compare_data_checks_delta(old_sheet, new_sheet, key_col_names)
+
     deltas: List[RowDelta] = []
     new_headers = new_sheet.lowest_headers
     new_header_to_idx = {h: i for i, h in enumerate(new_headers)}
@@ -467,9 +687,14 @@ def write_amendment_sheet(
             set_cell_value_safe(ws.cell(current_row, col_offset + 5), qc.comment)
 
         elif delta.change_type == "MODIFIED":
-            # CR-02, CR-03, CR-05: Set Critical Attributes, default QC Method, and 'requires re-QC: [...]'
+            # CR-02, CR-03, CR-05: Set Critical Attributes, QC Method based on changed attributes (Issue #17),
+            # and 'requires re-QC: [...]'
+            changed_fields = [d.field_name for d in delta.diffs]
+            mod_qc_method = evaluate_modified_qc_method(
+                cfg.qc_sheet_name, new_headers, delta.new_row_vals, changed_fields
+            )
             set_cell_value_safe(ws.cell(current_row, col_offset), crit_attrs)
-            set_cell_value_safe(ws.cell(current_row, col_offset + 1), default_qc_method)
+            set_cell_value_safe(ws.cell(current_row, col_offset + 1), mod_qc_method)
             set_cell_value_safe(date_cell, None)
             set_cell_value_safe(ws.cell(current_row, col_offset + 3), None)
 
@@ -625,7 +850,7 @@ def generate_amendment_qc_form(
         else "Design and Specification QC Form"
     )
 
-    wb_old = openpyxl.load_workbook(str(old_qc_path), data_only=True)
+    wb_old = openpyxl.load_workbook(str(old_qc_path), data_only=True, rich_text=True)
     old_sheets: Dict[str, OldQCSheetData] = {}
     try:
         for s_name in wb_old.sheetnames:
